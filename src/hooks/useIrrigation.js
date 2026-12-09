@@ -3,9 +3,9 @@ import { createAdapter } from '../adapters/irrigationAdapter';
 
 const INITIAL_STATE = {
   source: 'firebase',
-  url: 'http://192.168.137.10',
+  url: 'http://192.168.137.140',
   deviceId: import.meta.env.VITE_FIREBASE_DEVICE_ID || 'esp32-kebun-01',
-  simActive: true,
+  simActive: false,
   connStatus: 'offline',
   connInfo: 'Belum terhubung',
   lastReadingTs: null,
@@ -14,11 +14,13 @@ const INITIAL_STATE = {
   readings: { temp: null, hum: null, soil: null, tank: null },
   history: { temp: [], hum: [], soil: [], tank: [] },
   pump: false,
+  tankPump: null,
+  wateringState: null,
   mode: 'auto',
   pumpPending: false,
   pumpError: null,
   pumpSeconds: 0,
-  thresholds: { soil: 38, tank: 10 },
+  thresholds: { soil: 20, tank: 30 },
   logs: [],
 };
 
@@ -60,7 +62,7 @@ export function useIrrigation() {
                   pump: nextPump,
                 },
                 ...prev.logs,
-              ].slice(0, 50)
+              ].slice(0, 1000)
             : prev.logs;
 
         return {
@@ -73,6 +75,8 @@ export function useIrrigation() {
             tank: pushSpark(prev.history.tank, r.tank),
           },
           pump: nextPump,
+          tankPump: r.tankPump ?? prev.tankPump,
+          wateringState: r.wateringState ?? prev.wateringState,
           mode: r.mode || prev.mode,
           pumpSeconds: typeof r.pumpSeconds === 'number' ? r.pumpSeconds : prev.pumpSeconds,
           thresholds: r.thresholds ? { ...prev.thresholds, ...r.thresholds } : prev.thresholds,
@@ -91,7 +95,7 @@ export function useIrrigation() {
 
   useEffect(() => {
     const adapter = attachAdapter(INITIAL_STATE.simActive ? 'simulation' : INITIAL_STATE.source);
-    if (INITIAL_STATE.simActive) adapter.connect({});
+    adapter.connect({ url: INITIAL_STATE.url, deviceId: INITIAL_STATE.deviceId });
     const timer = setInterval(() => {
       setState((prev) => {
         if (!prev.lastReadingTs) return prev;

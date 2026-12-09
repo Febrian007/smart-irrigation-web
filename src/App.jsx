@@ -53,6 +53,19 @@ const PUMP_OPTIONS = [
 
 const modeName = (mode) => (mode === 'AUTO' ? 'Otomatis' : `Paksa ${mode}`);
 
+// Sama dengan MIN_PUMP_LEVEL_PCT & REFILL_STOP_PCT di firmware.
+const MIN_PUMP_LEVEL = 10;
+const REFILL_STOP = 80;
+const WATERING_LABEL = {
+  WAIT_SENSOR: 'Menunggu data sensor',
+  IDLE: 'Tanah cukup basah',
+  WATERING: 'Sedang menyiram',
+  SOAKING: 'Menunggu air meresap',
+  COOLDOWN: 'Istirahat setelah 4 kali siram',
+  TANK_LOW: 'Tanah kering, tetapi wadah kosong',
+  MANUAL: 'Dikendalikan manual',
+};
+
 const formatDuration = (sec) => {
   if (!sec || sec < 60) return `${sec || 0} dtk`;
   return `${Math.floor(sec / 60)} mnt ${sec % 60} dtk`;
@@ -94,7 +107,7 @@ function ChipGroup({ options, value, onChange, label }) {
 }
 
 /** Kartu pompa: bulatan beriak, pilihan mode meluncur, konfirmasi sebelum kirim. */
-function PumpCard({ running, mode, seconds, soilThreshold, pendingMode, onPick, onConfirm, onCancel, footer }) {
+function PumpCard({ running, mode, seconds, tankPump, wateringState, soilThreshold, pendingMode, onPick, onConfirm, onCancel, footer }) {
   return (
     <Card glow={running ? TONE.mint : null} className="flex flex-col gap-4 p-5 sm:p-6">
       <div className="flex items-center gap-3">
@@ -147,6 +160,13 @@ function PumpCard({ running, mode, seconds, soilThreshold, pendingMode, onPick, 
           {mode === 'AUTO'
             ? `Pompa menyala otomatis saat kelembapan tanah di bawah ${soilThreshold}%.`
             : `Mode manual aktif (${modeName(mode)}). Pilih AUTO untuk kembali otomatis.`}
+        </p>
+      )}
+      {(WATERING_LABEL[wateringState] || typeof tankPump === 'boolean') && (
+        <p className="text-xs font-semibold text-ink-2">
+          {[WATERING_LABEL[wateringState], typeof tankPump === 'boolean' && `Pompa sumber: ${tankPump ? 'ON' : 'OFF'}`]
+            .filter(Boolean)
+            .join(' · ')}
         </p>
       )}
       {footer}
@@ -244,6 +264,7 @@ export default function App() {
   const history = useMemo(() => {
     if (!irrigation.logs.length) return [];
     return [...irrigation.logs].reverse().map((row) => ({
+      ts: row.ts,
       time: new Date(row.ts).toLocaleTimeString('id-ID', { hour12: false }),
       soil: row.soil ?? 0,
       tank: row.tank ?? 0,
@@ -253,11 +274,8 @@ export default function App() {
     }));
   }, [irrigation.logs]);
 
-  // Status pompa aktual (proteksi tangki kosong ikut dihitung)
-  const isPumpRunning = useMemo(() => {
-    if (irrigation.readings.tank !== null && irrigation.readings.tank <= tankThreshold) return false;
-    return irrigation.pump;
-  }, [irrigation.pump, irrigation.readings.tank, tankThreshold]);
+  // Status pompa aktual dari ESP32 (proteksi wadah kosong sudah diatur firmware)
+  const isPumpRunning = irrigation.pump;
 
   const triggerToast = (msg) => {
     setToastMsg(msg);
@@ -301,25 +319,15 @@ export default function App() {
     });
   };
 
-  // Data grafik sesuai rentang waktu
+  // Data grafik sesuai rentang waktu: hanya pembacaan asli sejak halaman dibuka
   const filteredChartData = useMemo(() => {
-    if (timeRange === 'LIVE' || !live) return history;
-    const now = new Date();
-    const stepMs = timeRange === '15M' ? 60 * 1000 : timeRange === '1H' ? 5 * 60 * 1000 : 2 * 3600 * 1000;
-    const points = [];
-    for (let i = 11; i >= 0; i--) {
-      const t = new Date(now.getTime() - i * stepMs);
-      const timeStr = timeRange === '24H' ? `${String(t.getHours()).padStart(2, '0')}:00` : t.toTimeString().slice(0, 5);
-      points.push({
-        time: timeStr,
-        soil: Number((sensors.soil + Math.sin(i * 0.7) * 5).toFixed(1)),
-        tank: Number(Math.min(100, Math.max(5, sensors.tank + (11 - i) * 0.4)).toFixed(1)),
-        temp: Number((sensors.temp + Math.cos(i * 0.5) * 1.4).toFixed(1)),
-        humidity: Number((sensors.humidity + Math.sin(i * 0.4) * 4).toFixed(1)),
-      });
-    }
-    return points;
-  }, [timeRange, history, live, sensors.soil, sensors.tank, sensors.temp, sensors.humidity]);
+    if (timeRange === 'LIVE') return history.slice(-30);
+    const since = Date.now() - (timeRange === '15M' ? 15 : 60) * 60 * 1000;
+    const rows = history.filter((row) => row.ts >= since);
+    // Maksimal ~120 titik agar grafik tetap terbaca
+    const step = Math.ceil(rows.length / 120) || 1;
+    return rows.filter((_, i) => (rows.length - 1 - i) % step === 0);
+  }, [timeRange, history]);
 
   const sensorStats = useMemo(() => {
     const result = {};
@@ -385,10 +393,11 @@ export default function App() {
     : irrigation.connInfo || 'Belum terhubung';
   const soilDry = live && sensors.soil < soilThreshold;
   const soilColor = soilDry ? TONE.amber : TONE.mint;
-  const tankLow = live && sensors.tank !== null && sensors.tank <= tankThreshold;
+  const tankLow = live && sensors.tank !== null && sensors.tank < MIN_PUMP_LEVEL;
+  const refilling = live && sensors.tank !== null && sensors.tank < tankThreshold;
   const tankColor = tankLow ? TONE.coral : TONE.brand;
   const hot = live && sensors.temp > 35;
-  const spark = (key) => history.map((h) => h[key]);
+  const spark = (key) => history.slice(-30).map((h) => h[key]);
 
   return (
     <div className="min-h-screen font-sans text-ink">
@@ -470,7 +479,7 @@ export default function App() {
                   onChange={(e) =>
                     dataSource === 'firebase' ? setFirebaseDeviceId(e.target.value) : setEspIp(e.target.value)
                   }
-                  placeholder={dataSource === 'firebase' ? 'esp32-kebun-01' : 'http://192.168.137.10'}
+                  placeholder={dataSource === 'firebase' ? 'esp32-kebun-01' : 'http://192.168.137.140'}
                   className="h-12 w-full rounded-2xl border border-line bg-night px-4 font-mono text-sm text-ink outline-none transition-colors placeholder:text-ink-3 focus:border-brand"
                 />
               </div>
@@ -576,7 +585,7 @@ export default function App() {
         {tankLow && (
           <div className="rise-in flex items-center gap-3 rounded-2xl border border-coral/50 bg-coral/10 px-4 py-3 text-sm font-bold text-coral">
             <PulseDot color={TONE.coral} size={9} />
-            PERINGATAN: Level air tangki di bawah ambang batas! Segera isi ulang.
+            PERINGATAN: Air di wadah di bawah {MIN_PUMP_LEVEL}%. Pompa siram ditahan agar tidak jalan kering.
           </div>
         )}
 
@@ -728,7 +737,7 @@ export default function App() {
                       <p className="text-xs font-semibold text-ink-2">{SENSORS.tank.label}</p>
                       {live && (
                         <Pill color={tankLow ? TONE.coral : TONE.mint} pulse={tankLow}>
-                          {tankLow ? 'RENDAH' : 'AMAN'}
+                          {tankLow ? 'KOSONG' : refilling ? 'PERLU ISI' : 'AMAN'}
                         </Pill>
                       )}
                     </div>
@@ -739,7 +748,7 @@ export default function App() {
                       />
                       <span className="text-base font-bold text-ink-2">%</span>
                     </div>
-                    <p className="mt-1 text-xs font-medium text-ink-3">Ambang &lt; {tankThreshold}%</p>
+                    <p className="mt-1 text-xs font-medium text-ink-3">Isi mulai &lt; {tankThreshold}%</p>
                     <div className="mt-2">
                       <Sparkline values={spark('tank')} color={tankColor} height={28} />
                     </div>
@@ -760,7 +769,7 @@ export default function App() {
                   </button>
                 </SectionTitle>
                 <div className="mt-4">
-                  <SensorChart data={history} activeSensors={activeChartSensors} />
+                  <SensorChart data={history.slice(-30)} activeSensors={activeChartSensors} />
                 </div>
               </Card>
 
@@ -768,6 +777,8 @@ export default function App() {
                 running={isPumpRunning}
                 mode={pumpMode}
                 seconds={irrigation.pumpSeconds}
+                tankPump={irrigation.tankPump}
+                wateringState={irrigation.wateringState}
                 soilThreshold={soilThreshold}
                 pendingMode={pendingMode}
                 onPick={setPendingMode}
@@ -794,7 +805,7 @@ export default function App() {
               <SectionTitle
                 icon={LineChart}
                 title="Analitik & Grafik Semua Sensor"
-                subtitle="Pilih rentang waktu dan nyalakan atau matikan sensor untuk membandingkan data"
+                subtitle="Data asli yang diterima sejak halaman ini dibuka"
               >
                 <ChipGroup
                   label="Rentang waktu"
@@ -804,7 +815,6 @@ export default function App() {
                     { id: 'LIVE', label: 'Live' },
                     { id: '15M', label: '15 Menit' },
                     { id: '1H', label: '1 Jam' },
-                    { id: '24H', label: '24 Jam' },
                   ]}
                 />
               </SectionTitle>
@@ -942,6 +952,8 @@ export default function App() {
               running={isPumpRunning}
               mode={pumpMode}
               seconds={irrigation.pumpSeconds}
+              tankPump={irrigation.tankPump}
+              wateringState={irrigation.wateringState}
               soilThreshold={soilThreshold}
               pendingMode={pendingMode}
               onPick={setPendingMode}
@@ -950,7 +962,7 @@ export default function App() {
               footer={
                 <div className="flex items-center justify-between rounded-2xl border border-line bg-night px-4 py-3 text-xs">
                   <span className="text-ink-2">Proteksi tangki kosong</span>
-                  <span className="font-bold text-mint">Aktif (&lt; {tankThreshold}%)</span>
+                  <span className="font-bold text-mint">Aktif (&lt; {MIN_PUMP_LEVEL}%)</span>
                 </div>
               }
             />
@@ -959,15 +971,15 @@ export default function App() {
               <SectionTitle
                 icon={Sliders}
                 title="Kalibrasi Ambang Batas"
-                subtitle="Atur batas otomatis pompa & peringatan tangki"
+                subtitle="Atur batas pompa siram & pompa sumber"
               />
               <ThresholdSlider
                 id="thr-soil"
                 label="Ambang Kelembapan Tanah"
                 value={inputSoilThresh}
                 onChange={setInputSoilThresh}
-                min={10}
-                max={85}
+                min={5}
+                max={95}
                 color={TONE.mint}
                 alertColor={TONE.amber}
                 current={live ? sensors.soil : null}
@@ -983,21 +995,21 @@ export default function App() {
               <div className="border-t border-line" />
               <ThresholdSlider
                 id="thr-tank"
-                label="Ambang Level Air Tangki"
+                label="Mulai Isi Wadah (Pompa Sumber)"
                 value={inputTankThresh}
                 onChange={setInputTankThresh}
-                min={5}
-                max={50}
+                min={15}
+                max={90}
                 color={TONE.brand}
                 alertColor={TONE.coral}
                 current={live ? sensors.tank : null}
                 below={live && sensors.tank < inputTankThresh}
                 hint={
                   !live
-                    ? 'Peringatan muncul bila level air tangki di bawah ambang ini.'
+                    ? `Pompa sumber menyala di bawah ambang ini, mati di ${REFILL_STOP}%.`
                     : sensors.tank < inputTankThresh
-                    ? `Saat ini ${sensors.tank.toFixed(1)}%, di bawah ambang: peringatan aktif.`
-                    : `Saat ini ${sensors.tank.toFixed(1)}%, tangki masih aman.`
+                    ? `Saat ini ${sensors.tank.toFixed(1)}%, di bawah ambang: pompa sumber mengisi sampai ${REFILL_STOP}%.`
+                    : `Saat ini ${sensors.tank.toFixed(1)}%, di atas ambang. Pengisian berhenti di ${REFILL_STOP}%.`
                 }
               />
               <button
