@@ -1,6 +1,6 @@
 import { initializeApp, getApps } from '@firebase/app';
-import { getAuth, signInAnonymously } from '@firebase/auth';
-import { getDatabase, onValue, ref, set, serverTimestamp } from '@firebase/database';
+import { getAuth, signInWithEmailAndPassword } from '@firebase/auth';
+import { getDatabase, onValue, ref, set } from '@firebase/database';
 
 const env = import.meta.env;
 const firebaseConfig = {
@@ -71,6 +71,8 @@ export function createSSEAdapter() {
           soil: Number(d.soil_moisture),
           tank: Number(d.water_level),
           pump: Boolean(d.irrigation_pump),
+          tankPump: typeof d.tank_pump === 'boolean' ? d.tank_pump : undefined,
+          wateringState: d.watering_state,
           mode: mapMode(d.pump_mode),
           pumpSeconds: Number(d.pump_active_sec || 0),
           thresholds:
@@ -159,7 +161,8 @@ export function createSimulationAdapter() {
     pump: false,
     mode: 'auto',
     pumpSeconds: 0,
-    thresholds: { soil: 38, tank: 10 },
+    thresholds: { soil: 20, tank: 30 },
+    tankPump: false,
   };
   const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 
@@ -176,6 +179,9 @@ export function createSimulationAdapter() {
     }
 
     sim.pump = sim.mode === 'auto' ? sim.soil < sim.thresholds.soil : sim.mode === 'manual_on';
+    if (sim.tankPump) sim.tank = clamp(+(sim.tank + 3).toFixed(2), 4, 100);
+    if (sim.tank < sim.thresholds.tank) sim.tankPump = true;
+    if (sim.tank >= 80) sim.tankPump = false;
 
     readingCb({
       ts: Date.now(),
@@ -184,6 +190,7 @@ export function createSimulationAdapter() {
       soil: sim.soil,
       tank: sim.tank,
       pump: sim.pump,
+      tankPump: sim.tankPump,
       mode: sim.mode,
       pumpSeconds: sim.pumpSeconds,
       thresholds: { ...sim.thresholds },
@@ -227,45 +234,57 @@ export function createFirebaseAdapter() {
   let readingCb = () => {};
   let unsubscribe = null;
   let database = null;
-  let deviceId = '';
+  let lastControl = { pump_mode: 'AUTO', soil_threshold: 20, tank_threshold: 30 };
+
+  const toUiMode = (raw) =>
+    ({ AUTO: 'auto', MANUAL_ON: 'manual_on', MANUAL_OFF: 'manual_off' })[raw] || 'auto';
+  const toFbMode = (ui) =>
+    ({ auto: 'AUTO', manual_on: 'MANUAL_ON', manual_off: 'MANUAL_OFF' })[ui] || 'AUTO';
+
   return {
     id: 'firebase',
-    async connect(config = {}) {
+    async connect() {
       try {
-        deviceId = (config.deviceId || 'esp32-kebun-01').trim();
-        if (!deviceId) throw new Error('Device ID kosong');
         const firebase = getFirebaseDatabase();
         database = firebase.database;
         statusCb('connecting', 'Menghubungkan ke Firebase…');
-        await signInAnonymously(getAuth(firebase.app));
+        const email = env.VITE_FIREBASE_EMAIL;
+        const password = env.VITE_FIREBASE_PASSWORD;
+        if (!email || !password) {
+          throw new Error('Isi VITE_FIREBASE_EMAIL dan VITE_FIREBASE_PASSWORD di .env.local');
+        }
+        await signInWithEmailAndPassword(getAuth(firebase.app), email, password);
+
         unsubscribe = onValue(
-          ref(database, `devices/${deviceId}/live`),
+          ref(database, 'irrigation'),
           (snapshot) => {
-            const d = snapshot.val();
-            if (!d) {
+            const root = snapshot.val();
+            if (!root || !root.live) {
               statusCb('offline', 'Menunggu data perangkat');
               return;
             }
-            statusCb('online', 'Terhubung ke Firebase');
-            const value = (...keys) => {
-              for (const key of keys) if (d[key] !== undefined && d[key] !== null) return Number(d[key]);
-              return undefined;
+            const d = root.live;
+            const c = root.control || lastControl;
+            lastControl = {
+              pump_mode: c.pump_mode || 'AUTO',
+              soil_threshold: Number(c.soil_threshold ?? 20),
+              tank_threshold: Number(c.tank_threshold ?? 30),
             };
-            const rawMode = d.mode || d.pump_mode || 'auto';
-            const mode = ({ AUTO: 'auto', MANUAL_ON: 'manual_on', MANUAL_OFF: 'manual_off' })[rawMode] || rawMode;
-            const pumpValue = d.pump ?? d.pump_on ?? d.irrigation_pump;
+
+            statusCb('online', 'Terhubung ke Firebase');
             readingCb({
-              ts: d.ts || d.updatedAt || Date.now(),
-              temp: value('temp', 'temperature'),
-              hum: value('hum', 'humidity'),
-              soil: value('soil', 'soil_moisture'),
-              tank: value('tank', 'water_level'),
-              pump: typeof pumpValue === 'boolean' ? pumpValue : undefined,
-              mode,
-              pumpSeconds: value('pumpSeconds', 'pump_active_sec'),
-              thresholds: d.thresholds || ((d.soil_threshold !== undefined && d.tank_threshold !== undefined)
-                ? { soil: Number(d.soil_threshold), tank: Number(d.tank_threshold) }
-                : undefined),
+              ts: Date.now(),
+              temp: d.temperature !== undefined ? Number(d.temperature) : undefined,
+              hum: d.humidity !== undefined ? Number(d.humidity) : undefined,
+              soil: d.soil_moisture !== undefined ? Number(d.soil_moisture) : undefined,
+              tank: d.water_level !== undefined ? Number(d.water_level) : undefined,
+              pump: typeof d.irrigation_pump === 'boolean' ? d.irrigation_pump : undefined,
+              mode: toUiMode(lastControl.pump_mode),
+              pumpSeconds: d.pump_active_sec !== undefined ? Number(d.pump_active_sec) : undefined,
+              thresholds: {
+                soil: lastControl.soil_threshold,
+                tank: lastControl.tank_threshold,
+              },
               addLog: true,
             });
           },
@@ -284,21 +303,24 @@ export function createFirebaseAdapter() {
     onStatus(cb) { statusCb = cb; },
     async sendCommand(cmd) {
       if (!database) database = getFirebaseDatabase().database;
-      const mode = cmd.type === 'mode' ? 'auto' : (cmd.value === 'on' ? 'manual_on' : 'manual_off');
-      await set(ref(database, `devices/${deviceId}/commands/pump`), {
-        mode,
-        pump: mode === 'manual_on',
-        updatedAt: serverTimestamp(),
-      });
-      readingCb({ ts: Date.now(), mode, pump: mode === 'manual_on', addLog: false });
+      const modeUi = cmd.type === 'mode' ? 'auto' : (cmd.value === 'on' ? 'manual_on' : 'manual_off');
+      const nextControl = {
+        ...lastControl,
+        pump_mode: toFbMode(modeUi),
+      };
+      await set(ref(database, 'irrigation/control'), nextControl);
+      lastControl = nextControl;
+      readingCb({ ts: Date.now(), mode: modeUi, pump: modeUi === 'manual_on', addLog: false });
     },
     async saveThresholds(thresholds) {
       if (!database) database = getFirebaseDatabase().database;
-      await set(ref(database, `devices/${deviceId}/config/thresholds`), {
-        soil: thresholds.soil,
-        tank: thresholds.tank,
-        updatedAt: serverTimestamp(),
-      });
+      const nextControl = {
+        ...lastControl,
+        soil_threshold: Number(thresholds.soil),
+        tank_threshold: Number(thresholds.tank),
+      };
+      await set(ref(database, 'irrigation/control'), nextControl);
+      lastControl = nextControl;
       readingCb({ ts: Date.now(), thresholds, addLog: false });
     },
   };
